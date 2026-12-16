@@ -134,6 +134,28 @@ func TestACMEChallenge(t *testing.T) {
 		t.Fatalf("DeleteRecords(second): deleted %d, err %v", len(deleted), err)
 	}
 	assertTXT(t, ctx, p, zone, name)
+
+	// Both values in one call each. The delete sends two deletes from the
+	// same record set in one batch: each delete gives the other records of
+	// the set new ids, so this checks that Netsite resolves the ids of a
+	// batch against the zone as it was before the batch.
+	added, err := p.AppendRecords(ctx, zone, []libdns.Record{first, second})
+	if err != nil {
+		t.Fatalf("AppendRecords(both): %v", err)
+	}
+	if len(added) != 2 {
+		t.Fatalf("AppendRecords(both): returned %d records, want 2", len(added))
+	}
+	assertTXT(t, ctx, p, zone, name, first.Text, second.Text)
+
+	deleted, err = p.DeleteRecords(ctx, zone, []libdns.Record{first, second})
+	if err != nil {
+		t.Fatalf("DeleteRecords(both): %v", err)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("DeleteRecords(both): deleted %d records, want 2", len(deleted))
+	}
+	assertTXT(t, ctx, p, zone, name)
 }
 
 // assertTXT checks that the TXT values at name are exactly want.
