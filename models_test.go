@@ -1,8 +1,10 @@
 package netsite
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/libdns/libdns"
 )
@@ -94,6 +96,54 @@ func TestAPITTL(t *testing.T) {
 	for in, want := range cases {
 		if got := apiTTL(in); got != want {
 			t.Errorf("apiTTL(%v) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestQuoteTXT(t *testing.T) {
+	tests := map[string]string{
+		` lead`:       `" lead"`,
+		"a\"\tb":      "\"a\\\"\tb\"", // the tab stays a tab
+		`back\slash"`: `"back\\slash\""`,
+		"bell\x07":    `"bell\007"`,
+		`"æøå"`:       `"\"æøå\""`, // UTF-8 is kept as is
+	}
+	for in, want := range tests {
+		if got := quoteTXT(in); got != want {
+			t.Errorf("quoteTXT(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestTXTRoundTrip checks that every TXT value survives encodeTXT and
+// decodeTXT unchanged, including long values that must be split into
+// character-strings of at most 255 bytes.
+func TestTXTRoundTrip(t *testing.T) {
+	long := `"` + strings.Repeat("æ", 200) + strings.Repeat("x", 300) // 701 bytes, UTF-8 across a split
+	values := []string{
+		"plain", " leading space", "trailing space ", `say "hi"`, "a\t\"b",
+		`back\slash "quoted"`, "control\x01char ", long,
+	}
+	for _, v := range values {
+		enc := encodeTXT(v)
+		if !utf8.ValidString(enc) {
+			t.Errorf("encodeTXT(%q) is not valid UTF-8: %q", v, enc)
+		}
+		got, err := decodeTXT(enc)
+		if err != nil || got != v {
+			t.Errorf("round trip of %q: got %q, err %v (encoded %q)", v, got, err, enc)
+		}
+	}
+
+	// Each character-string of the long value holds at most 255 bytes.
+	parts := strings.Split(strings.Trim(quoteTXT(long), `"`), `" "`)
+	if len(parts) < 3 {
+		t.Fatalf("expected the long value split into 3+ strings, got %d", len(parts))
+	}
+	for i, part := range parts {
+		dec, err := unescapeTXT(part)
+		if err != nil || len(dec) > maxTXTString {
+			t.Errorf("part %d: %d bytes, err %v", i, len(dec), err)
 		}
 	}
 }

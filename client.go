@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -56,7 +57,7 @@ func (c *client) listZones(ctx context.Context) ([]apiZone, error) {
 // getZone returns the zone's serial and records.
 func (c *client) getZone(ctx context.Context, domain string) (apiZoneDetail, error) {
 	var zone apiZoneDetail
-	err := c.do(ctx, http.MethodGet, "/v1/domains/"+domain+"/dns", nil, &zone)
+	err := c.do(ctx, http.MethodGet, "/v1/domains/"+url.PathEscape(domain)+"/dns", nil, &zone)
 	return zone, err
 }
 
@@ -65,8 +66,9 @@ func (c *client) getZone(ctx context.Context, domain string) (apiZoneDetail, err
 // applied comes back as an *Error that still carries the outcomes.
 func (c *client) batch(ctx context.Context, domain string, req apiBatchRequest) ([]apiBatchOutcome, error) {
 	var res apiBatchResult
-	err := c.do(ctx, http.MethodPost, "/v1/domains/"+domain+"/dns/records/batch", req, &res)
-	if apiErr, ok := errors.AsType[*Error](err); ok && len(apiErr.outcomes) > 0 {
+	err := c.do(ctx, http.MethodPost, "/v1/domains/"+url.PathEscape(domain)+"/dns/records/batch", req, &res)
+	var apiErr *Error
+	if errors.As(err, &apiErr) && len(apiErr.outcomes) > 0 {
 		return apiErr.outcomes, err
 	}
 	return res.Outcomes, err
@@ -77,8 +79,8 @@ func (c *client) batch(ctx context.Context, domain string, req apiBatchRequest) 
 func (c *client) do(ctx context.Context, method, path string, body, out any) error {
 	for attempt := 1; ; attempt++ {
 		err := c.doOnce(ctx, method, path, body, out)
-		apiErr, ok := errors.AsType[*Error](err)
-		retryable := ok && (apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.Code == "DNS_ZONE_LOCKED")
+		var apiErr *Error
+		retryable := errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.Code == "DNS_ZONE_LOCKED")
 		if !retryable || attempt == maxAttempts {
 			return err
 		}

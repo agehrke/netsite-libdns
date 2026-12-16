@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/libdns/libdns"
 )
@@ -146,6 +147,9 @@ func toLibdns(ar apiRecord) libdns.Record {
 // fromLibdns converts a libdns record to a batch create operation.
 func fromLibdns(rec libdns.Record) (apiBatchOp, error) {
 	rr := rec.RR()
+	if rr.Name == "" {
+		return apiBatchOp{}, errEmptyName(rr)
+	}
 	op := apiBatchOp{
 		Action:     "create",
 		Host:       apiHost(rr.Name),
@@ -163,9 +167,9 @@ func fromLibdns(rec libdns.Record) (apiBatchOp, error) {
 
 	switch r := parsed.(type) {
 	case libdns.CNAME:
-		op.Value = strings.TrimSuffix(r.Target, ".")
+		op.Value = trimDot(r.Target)
 	case libdns.NS:
-		op.Value = strings.TrimSuffix(r.Target, ".")
+		op.Value = trimDot(r.Target)
 	case libdns.MX:
 		prio := int(r.Preference)
 		op.Priority = &prio
@@ -180,12 +184,17 @@ func fromLibdns(rec libdns.Record) (apiBatchOp, error) {
 	return op, nil
 }
 
-// apiHost converts a libdns relative name to the API's host field.
+// apiHost converts a libdns relative name to the API's host field. Names
+// are case-insensitive; the API stores them in lowercase.
 func apiHost(name string) string {
-	if name == "" {
-		return "@"
-	}
 	return strings.ToLower(name)
+}
+
+// errEmptyName is returned for a record without a name. libdns requires a
+// name; "@" is the zone apex. An empty name is refused rather than taken as
+// the apex, so that a zero-valued record cannot delete the apex records.
+func errEmptyName(rr libdns.RR) error {
+	return fmt.Errorf("netsite: %s record has an empty name; use \"@\" for the zone apex", rr.Type)
 }
 
 // apiTTL converts a libdns TTL to seconds within the API's limits. 0 means
@@ -226,10 +235,48 @@ func deref(p *int) int {
 // is. Text the API would misread (leading or trailing whitespace, quotes) is
 // sent in quoted zone-file form, which the API also accepts.
 func encodeTXT(text string) string {
-	if text != strings.TrimSpace(text) || strings.Contains(text, `"`) {
-		return strconv.Quote(text)
+	if text == strings.TrimSpace(text) && !strings.Contains(text, `"`) {
+		return text
 	}
-	return text
+	return quoteTXT(text)
+}
+
+// maxTXTString is the most bytes one DNS character-string can hold.
+const maxTXTString = 255
+
+// quoteTXT writes text in quoted zone-file form (RFC 1035 §5.1): one or more
+// character-strings of at most 255 bytes, each in double quotes, separated
+// by a space. Inside the quotes, " and \ are escaped with a backslash and
+// control characters (except tab) are written as \DDD, a decimal byte value.
+// Other text, including UTF-8, is written as is; strings are only split
+// between whole characters, so the value stays valid UTF-8.
+//
+// This is not Go's strconv.Quote: Go writes escapes such as \t and \x00,
+// which zone-file syntax reads as the letters t and x00.
+func quoteTXT(text string) string {
+	var sb strings.Builder
+	sb.WriteByte('"')
+	n := 0 // bytes in the current character-string
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if n+size > maxTXTString {
+			sb.WriteString(`" "`)
+			n = 0
+		}
+		switch {
+		case r == '"' || r == '\\':
+			sb.WriteByte('\\')
+			sb.WriteByte(byte(r))
+		case (r < 0x20 && r != '\t') || r == 0x7f:
+			fmt.Fprintf(&sb, "\\%03d", r)
+		default:
+			sb.WriteString(text[i : i+size])
+		}
+		n += size
+		i += size
+	}
+	sb.WriteByte('"')
+	return sb.String()
 }
 
 // decodeTXT undoes the API's quoted form: when a TXT value is made entirely

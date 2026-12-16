@@ -41,6 +41,12 @@ type fakeAPI struct {
 type fakeZone struct {
 	serial  int64
 	records []apiRecord
+
+	// noSerial makes the zone answer "serial": null, as the API does for a
+	// zone without a readable SOA record.
+	noSerial bool
+	// sentSerial records whether the last batch carried expected_serial.
+	sentSerial bool
 }
 
 func newFakeAPI(t *testing.T, token string) (*fakeAPI, *httptest.Server) {
@@ -97,7 +103,11 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "DOMAIN_NOT_FOUND", nil)
 			return
 		}
-		writeData(w, http.StatusOK, apiZoneDetail{Domain: parts[0], Serial: &z.serial, Records: z.records})
+		detail := apiZoneDetail{Domain: parts[0], Records: z.records}
+		if !z.noSerial {
+			detail.Serial = &z.serial
+		}
+		writeData(w, http.StatusOK, detail)
 
 	case r.Method == http.MethodPost && len(parts) == 4 && parts[1] == "dns" && parts[3] == "batch":
 		f.batches++
@@ -116,6 +126,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.beforeBatch != nil {
 			f.beforeBatch(z)
 		}
+		z.sentSerial = req.ExpectedSerial != nil
 		if req.ExpectedSerial != nil && *req.ExpectedSerial != z.serial {
 			writeErr(w, http.StatusConflict, "DNS_ZONE_CHANGED", nil)
 			return
@@ -155,6 +166,11 @@ func (f *fakeAPI) applyBatch(w http.ResponseWriter, z *fakeZone, ops []apiBatchO
 		case "create":
 			rec := apiRecord{Host: op.Host, Type: op.Type, Value: op.Value, Priority: op.Priority, TTLSeconds: op.TTLSeconds}
 			o.Host, o.Type = &rec.Host, &rec.Type
+			if z.cnameClash(rec) {
+				o.Outcome = "failed"
+				o.Error = &apiError{Code: "DNS_RECORD_CONFLICT", Message: "CNAME clash"}
+				continue
+			}
 			setTTL := z.setTTL(rec.Host, rec.Type)
 			if rec.TTLSeconds == 0 {
 				rec.TTLSeconds = setTTL
@@ -187,7 +203,41 @@ func (f *fakeAPI) applyBatch(w http.ResponseWriter, z *fakeZone, ops []apiBatchO
 	if changed {
 		z.serial++
 	}
-	writeData(w, http.StatusOK, apiBatchResult{Outcomes: outcomes})
+
+	// Like the real API: 200 when nothing failed, 207 when some rows took
+	// effect and some failed, and an error carrying the rows in
+	// error.outcomes when none took effect.
+	var failed *apiError
+	tookEffect := false
+	for _, o := range outcomes {
+		if o.Outcome == "failed" && failed == nil {
+			failed = o.Error
+		}
+		tookEffect = tookEffect || o.Outcome == "applied" || o.Outcome == "skipped"
+	}
+	switch {
+	case failed == nil:
+		writeData(w, http.StatusOK, apiBatchResult{Outcomes: outcomes})
+	case tookEffect:
+		writeData(w, http.StatusMultiStatus, apiBatchResult{Outcomes: outcomes})
+	default:
+		status := http.StatusConflict
+		if failed.Code == "DNS_RECORD_NOT_FOUND" {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, failed.Code, outcomes)
+	}
+}
+
+// cnameClash reports whether creating rec would put a CNAME next to other
+// records at the same host, which DNS does not allow.
+func (z *fakeZone) cnameClash(rec apiRecord) bool {
+	for _, r := range z.records {
+		if r.Host == rec.Host && r.Type != rec.Type && (r.Type == "CNAME" || rec.Type == "CNAME") {
+			return true
+		}
+	}
+	return false
 }
 
 // find returns the index of the record with the same host, type, value and

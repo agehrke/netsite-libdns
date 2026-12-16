@@ -62,6 +62,9 @@ func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record
 // Note that Netsite keeps one TTL per record set (name and type): a record
 // appended with a TTL changes the TTL of the other records of its set.
 func (p *Provider) AppendRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
+	if len(records) == 0 {
+		return nil, nil // nothing to do; don't spend a write request
+	}
 	c, err := p.client()
 	if err != nil {
 		return nil, err
@@ -72,7 +75,7 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 	}
 
 	outcomes, err := c.batch(ctx, apiDomain(zone), apiBatchRequest{Operations: ops})
-	done, err := checkOutcomes(ops, outcomes, err)
+	done, err := batchResult(ops, outcomes, err)
 	return pick(canonical(records), done), err
 }
 
@@ -83,6 +86,9 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 // it was read. The batch is not atomic: if an error is returned, some of the
 // changes may have been applied.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
+	if len(records) == 0 {
+		return nil, nil // no record sets named, so nothing to change
+	}
 	c, err := p.client()
 	if err != nil {
 		return nil, err
@@ -123,7 +129,7 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 		if isZoneChanged(err) && attempt < zoneChangedRetries {
 			continue
 		}
-		done, err := checkOutcomes(ops, outcomes, err)
+		done, err := batchResult(ops, outcomes, err)
 		// The creates are the last len(creates) operations.
 		return pick(wanted, done[len(ops)-len(creates):]), err
 	}
@@ -133,6 +139,9 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 // record's Type, TTL and Data may be left empty to match any value; Name is
 // always required. It returns the records that were deleted.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
 	c, err := p.client()
 	if err != nil {
 		return nil, err
@@ -144,6 +153,9 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 	match := make([]libdns.RR, len(records))
 	for i, rec := range records {
 		match[i] = rec.RR()
+		if match[i].Name == "" {
+			return nil, errEmptyName(match[i])
+		}
 		if match[i].Data != "" {
 			match[i] = canonical([]libdns.Record{rec})[0]
 		}
@@ -175,7 +187,7 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 		if isZoneChanged(err) && attempt < zoneChangedRetries {
 			continue
 		}
-		done, err := checkOutcomes(ops, outcomes, err)
+		done, err := batchResult(ops, outcomes, err)
 		return pick(candidates, done), err
 	}
 }
@@ -233,6 +245,10 @@ func createOps(records []libdns.Record) ([]apiBatchOp, error) {
 // canonical returns records the way the zone will hold them: converted to
 // the API's form and back. This makes input records comparable to records
 // read from the zone (trailing dots, lowercase host names, quoting).
+//
+// A record that fromLibdns cannot convert is returned unchanged. Callers
+// have either validated the records already (createOps), or only compare
+// them, where an unconvertible record simply matches nothing in the zone.
 func canonical(records []libdns.Record) []libdns.RR {
 	out := make([]libdns.RR, len(records))
 	for i, rec := range records {
@@ -247,16 +263,33 @@ func canonical(records []libdns.Record) []libdns.RR {
 	return out
 }
 
-// checkOutcomes reports, per operation, whether it took effect (applied, or
-// skipped because the zone already was as asked), and returns an error
+// batchResult combines the error of a batch request with its outcome rows.
+// When the API answered an error, it stays in the returned error (wrapped
+// with %w), so callers can still get the *Error and its request id.
+func batchResult(ops []apiBatchOp, outcomes []apiBatchOutcome, batchErr error) ([]bool, error) {
+	if batchErr != nil && len(outcomes) == 0 {
+		// Refused as a whole (or not sent): there are no rows to read.
+		return make([]bool, len(ops)), batchErr
+	}
+	done, rowsErr := checkOutcomes(ops, outcomes)
+	switch {
+	case batchErr != nil && rowsErr != nil:
+		return done, fmt.Errorf("%w; %w", batchErr, rowsErr)
+	case batchErr != nil:
+		return done, batchErr
+	default:
+		return done, rowsErr
+	}
+}
+
+// checkOutcomes reads the outcome rows of a batch, one per operation and in
+// the same order. It reports per operation whether it took effect (applied,
+// or skipped because the zone already was as asked), and returns an error
 // describing every operation that did not.
-func checkOutcomes(ops []apiBatchOp, outcomes []apiBatchOutcome, err error) ([]bool, error) {
+func checkOutcomes(ops []apiBatchOp, outcomes []apiBatchOutcome) ([]bool, error) {
 	done := make([]bool, len(ops))
 	if len(outcomes) != len(ops) {
-		if err == nil {
-			err = fmt.Errorf("netsite: batch answered %d outcomes for %d operations", len(outcomes), len(ops))
-		}
-		return done, err
+		return done, fmt.Errorf("netsite: batch answered %d outcomes for %d operations", len(outcomes), len(ops))
 	}
 
 	var problems []string
@@ -303,8 +336,8 @@ func pick(rrs []libdns.RR, done []bool) []libdns.Record {
 }
 
 func isZoneChanged(err error) bool {
-	apiErr, ok := errors.AsType[*Error](err)
-	return ok && apiErr.Code == "DNS_ZONE_CHANGED"
+	var apiErr *Error
+	return errors.As(err, &apiErr) && apiErr.Code == "DNS_ZONE_CHANGED"
 }
 
 func sameName(a, b libdns.RR) bool {

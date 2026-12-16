@@ -1,6 +1,6 @@
 module github.com/libdns/netsite/libdnstest
 
-go 1.26.8
+go 1.23
 
 replace github.com/libdns/netsite => ../
 

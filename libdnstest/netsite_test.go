@@ -81,7 +81,7 @@ func setup(t *testing.T) (*netsite.Provider, string) {
 		t.Skip("set NETSITE_API_TOKEN and NETSITE_TEST_ZONE to run integration tests")
 	}
 	if !strings.HasSuffix(zone, ".") {
-		t.Fatalf("NETSITE_TEST_ZONE must end with a dot, e.g. example.dk.")
+		t.Fatal("NETSITE_TEST_ZONE must end with a dot, e.g. example.dk.")
 	}
 	return &netsite.Provider{APIToken: token}, zone
 }

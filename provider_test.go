@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func TestACMEChallengeFlow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AppendRecords: %v", err)
 		}
-		if len(added) != 1 || added[0].(libdns.TXT).Text != rec.Text {
+		if txt, ok := added[0].(libdns.TXT); len(added) != 1 || !ok || txt.Text != rec.Text {
 			t.Fatalf("unexpected added records: %#v", added)
 		}
 	}
@@ -245,8 +246,8 @@ func TestAPIErrorIsReported(t *testing.T) {
 	_, srv := newFakeAPI(t, "nsk_secret")
 	p := &Provider{APIToken: "nsk_wrong", BaseURL: srv.URL}
 	_, err := p.GetRecords(context.Background(), zone)
-	apiErr, ok := errors.AsType[*Error](err)
-	if !ok || apiErr.Code != "INVALID_API_KEY" || apiErr.HTTPStatus != 401 {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_API_KEY" || apiErr.HTTPStatus != 401 {
 		t.Fatalf("expected INVALID_API_KEY error, got %v", err)
 	}
 }
@@ -269,4 +270,105 @@ func TestUserAgent(t *testing.T) {
 	if f.userAgent != "caddy/2.9.1" {
 		t.Errorf("overridden User-Agent: got %q, want %q", f.userAgent, "caddy/2.9.1")
 	}
+}
+
+func TestEmptyNameIsRefused(t *testing.T) {
+	p, f := newTestProvider(t,
+		apiRecord{Host: "@", Type: "A", Value: "192.0.2.1", TTLSeconds: 3600},
+		apiRecord{Host: "@", Type: "TXT", Value: "keep me", TTLSeconds: 3600},
+	)
+	ctx := context.Background()
+
+	// A zero-valued record must not be read as "everything at the apex".
+	if _, err := p.DeleteRecords(ctx, zone, []libdns.Record{libdns.RR{}}); err == nil {
+		t.Error("DeleteRecords with empty name: expected error")
+	}
+	if _, err := p.AppendRecords(ctx, zone, []libdns.Record{libdns.TXT{Text: "x"}}); err == nil {
+		t.Error("AppendRecords with empty name: expected error")
+	}
+	if _, err := p.SetRecords(ctx, zone, []libdns.Record{libdns.TXT{Text: "x"}}); err == nil {
+		t.Error("SetRecords with empty name: expected error")
+	}
+	if f.batches != 0 {
+		t.Errorf("expected no batch requests, got %d", f.batches)
+	}
+	assertZone(t, f, "@ A 192.0.2.1 3600", "@ TXT keep me 3600")
+}
+
+func TestEmptyInputMakesNoWrite(t *testing.T) {
+	p, f := newTestProvider(t)
+	ctx := context.Background()
+	for name, call := range map[string]func(context.Context, string, []libdns.Record) ([]libdns.Record, error){
+		"AppendRecords": p.AppendRecords,
+		"SetRecords":    p.SetRecords,
+		"DeleteRecords": p.DeleteRecords,
+	} {
+		if recs, err := call(ctx, zone, nil); err != nil || len(recs) != 0 {
+			t.Errorf("%s(nil): got %d records, err %v", name, len(recs), err)
+		}
+	}
+	if f.batches != 0 {
+		t.Errorf("expected no batch requests, got %d", f.batches)
+	}
+}
+
+func TestBatchErrorKeepsAPIError(t *testing.T) {
+	// Every operation fails: the API answers an error that carries the rows.
+	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+
+	added, err := p.AppendRecords(context.Background(), zone, []libdns.Record{
+		libdns.CNAME{Name: "www", Target: "example.dk."},
+	})
+	if len(added) != 0 {
+		t.Errorf("expected nothing added, got %d", len(added))
+	}
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected an *Error in the chain, got %v", err)
+	}
+	if apiErr.Code != "DNS_RECORD_CONFLICT" || apiErr.HTTPStatus != 409 || apiErr.RequestID != "req_fake" {
+		t.Errorf("unexpected API error: %+v", apiErr)
+	}
+	if !strings.Contains(err.Error(), `create CNAME www "example.dk"`) {
+		t.Errorf("error does not name the failed operation: %v", err)
+	}
+	assertZone(t, f, "www A 192.0.2.1 300")
+}
+
+func TestPartialBatch(t *testing.T) {
+	// One operation fails, one applies: HTTP 207. The applied record is
+	// returned together with an error about the failed one.
+	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+
+	added, err := p.AppendRecords(context.Background(), zone, []libdns.Record{
+		libdns.CNAME{Name: "www", Target: "example.dk."},
+		libdns.TXT{Name: "www", Text: "ok", TTL: 5 * time.Minute},
+	})
+	if err == nil || !strings.Contains(err.Error(), "1 of 2 operations did not succeed") {
+		t.Fatalf("expected an error about 1 of 2 operations, got %v", err)
+	}
+	if len(added) != 1 {
+		t.Fatalf("expected 1 added record, got %d", len(added))
+	}
+	if txt, ok := added[0].(libdns.TXT); !ok || txt.Text != "ok" {
+		t.Errorf("unexpected added record: %#v", added[0])
+	}
+	assertZone(t, f, "www A 192.0.2.1 300", "www TXT ok 300")
+}
+
+func TestSetRecordsWithoutSerial(t *testing.T) {
+	// A zone without a readable SOA has no serial: the batch is then sent
+	// without expected_serial.
+	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+	f.zones["example.dk"].noSerial = true
+
+	if _, err := p.SetRecords(context.Background(), zone, []libdns.Record{
+		libdns.Address{Name: "www", IP: netip.MustParseAddr("192.0.2.2"), TTL: 5 * time.Minute},
+	}); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+	if f.zones["example.dk"].sentSerial {
+		t.Error("expected no expected_serial in the batch")
+	}
+	assertZone(t, f, "www A 192.0.2.2 300")
 }
