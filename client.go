@@ -16,6 +16,10 @@ import (
 // defaultBaseURL is the netsite API. Paths in this file include the /v1 prefix.
 const defaultBaseURL = "https://api.netsite.app"
 
+// defaultUserAgent identifies this provider in requests to the Netsite API.
+// Provider.UserAgent overrides it.
+const defaultUserAgent = "libdns-netsite (+https://github.com/libdns/netsite)"
+
 // maxAttempts is how often a request is tried when the API asks us to come
 // back later (429 rate limit, or 409 DNS_ZONE_LOCKED).
 const maxAttempts = 3
@@ -25,6 +29,7 @@ type client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+	userAgent  string
 }
 
 // Error is returned when the netsite API answers with an error.
@@ -101,6 +106,7 @@ func (c *client) doOnce(ctx context.Context, method, path string, body, out any)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", c.userAgent)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -33,6 +33,9 @@ type fakeAPI struct {
 
 	// rateLimitNext makes the next request answer 429 once.
 	rateLimitNext bool
+
+	// userAgent is the User-Agent header of the last request.
+	userAgent string
 }
 
 type fakeZone struct {
@@ -66,6 +69,7 @@ func (f *fakeAPI) newID() string {
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.userAgent = r.Header.Get("User-Agent")
 
 	if f.rateLimitNext {
 		f.rateLimitNext = false

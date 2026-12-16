@@ -15,9 +15,6 @@ import (
 )
 
 // Provider facilitates DNS record manipulation with netsite.dk.
-//
-// Every write is one read of the zone followed by one batch request, so a
-// libdns call uses one request of the API's write budget (30 per 5 minutes).
 type Provider struct {
 	// APIToken is an API key ("nsk_...") created on netsite.app under
 	// Account > API keys. For ACME DNS-01 challenges only, a key with the
@@ -31,6 +28,10 @@ type Provider struct {
 	// HTTPClient is used for API requests. Optional; defaults to a client
 	// with a 30 second timeout.
 	HTTPClient *http.Client `json:"-"`
+
+	// UserAgent is sent as the User-Agent header. Optional; defaults to
+	// "libdns-netsite (+https://github.com/libdns/netsite)".
+	UserAgent string `json:"user_agent,omitempty"`
 }
 
 // zoneChangedRetries is how often SetRecords and DeleteRecords re-read the
@@ -209,7 +210,11 @@ func (p *Provider) client() (*client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &client{baseURL: baseURL, token: p.APIToken, httpClient: httpClient}, nil
+	ua := p.UserAgent
+	if ua == "" {
+		ua = defaultUserAgent
+	}
+	return &client{baseURL: baseURL, token: p.APIToken, httpClient: httpClient, userAgent: ua}, nil
 }
 
 // createOps converts records to batch create operations.

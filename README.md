@@ -29,12 +29,13 @@ p := &netsite.Provider{
 records, err := p.GetRecords(ctx, "example.com.")
 ```
 
-A custom HTTP client can be supplied:
+Optional fields:
 
 ```go
 p := &netsite.Provider{
 	APIToken:   "your-api-key",
-	HTTPClient: &http.Client{Timeout: 10 * time.Second},
+	HTTPClient: &http.Client{Timeout: 10 * time.Second}, // default: 30 second timeout
+	UserAgent:  "myapp/1.0", // default: libdns-netsite (+https://github.com/libdns/netsite)
 }
 ```
 

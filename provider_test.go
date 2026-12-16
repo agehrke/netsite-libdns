@@ -250,3 +250,23 @@ func TestAPIErrorIsReported(t *testing.T) {
 		t.Fatalf("expected INVALID_API_KEY error, got %v", err)
 	}
 }
+
+func TestUserAgent(t *testing.T) {
+	p, f := newTestProvider(t)
+	ctx := context.Background()
+
+	if _, err := p.GetRecords(ctx, zone); err != nil {
+		t.Fatalf("GetRecords: %v", err)
+	}
+	if want := "libdns-netsite (+https://github.com/libdns/netsite)"; f.userAgent != want {
+		t.Errorf("default User-Agent: got %q, want %q", f.userAgent, want)
+	}
+
+	p.UserAgent = "caddy/2.9.1"
+	if _, err := p.GetRecords(ctx, zone); err != nil {
+		t.Fatalf("GetRecords: %v", err)
+	}
+	if f.userAgent != "caddy/2.9.1" {
+		t.Errorf("overridden User-Agent: got %q, want %q", f.userAgent, "caddy/2.9.1")
+	}
+}
