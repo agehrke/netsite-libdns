@@ -2,109 +2,296 @@ package netsite
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/libdns/libdns"
 )
 
-// apiRecord is a DNS record as the netsite API represents it on the wire.
-//
-// ASSUMPTION: field names and types. Name is assumed to be relative to the
-// zone with "@" for the apex, TTL in seconds, and Content the RDATA in zone
-// file syntax (for MX/SRV the priority etc. is assumed to be part of Content).
-//
-// ASSUMPTION: TXT content is sent and returned unquoted. If the API turns out
-// to use quoted zone-file syntax (like Cloudflare), add encode/decode helpers
-// (see txt.go in github.com/libdns/cloudflare) and use them in
-// toLibdns/fromLibdns.
-type apiRecord struct {
-	ID      string `json:"id,omitempty"`
-	Name    string `json:"name"`
-	Type    string `json:"type"`
-	Content string `json:"content"`
-	TTL     int    `json:"ttl"` // seconds
+// This file holds the JSON types of the netsite API
+// (https://api.netsite.app, OpenAPI document at /openapi.json) and the
+// conversion between them and libdns records.
+
+// apiResponse is the envelope around every JSON response. The type parameter
+// T is the shape of data, which differs per operation.
+type apiResponse[T any] struct {
+	Success bool      `json:"success"`
+	Data    T         `json:"data"`
+	Error   *apiError `json:"error"`
+	Meta    apiMeta   `json:"meta"`
 }
 
-// apiDomain is a domain (zone) on the account.
-//
-// ASSUMPTION: field names.
-type apiDomain struct {
-	Name string `json:"name"` // e.g. "example.com", without trailing dot
+type apiMeta struct {
+	RequestID string `json:"request_id"`
 }
 
-// apiError is the error body returned by the API.
-//
-// ASSUMPTION: error format.
+// apiError is the error object of a failed response.
 type apiError struct {
-	Message string `json:"message"`
+	Code              string            `json:"code"`
+	Message           string            `json:"message"`
+	Errors            map[string][]any  `json:"errors,omitempty"` // field errors on 422
+	RetryAfterSeconds int               `json:"retry_after_seconds,omitempty"`
+	Outcomes          []apiBatchOutcome `json:"outcomes,omitempty"` // batch that applied nothing
 }
 
-// apiZone turns a libdns zone ("example.com.") into the form the API expects.
+// apiZone is an item of GET /v1/domains/dns/zones.
+type apiZone struct {
+	Domain string `json:"domain"` // punycode, no trailing dot
+}
+
+// apiZoneDetail is the data of GET /v1/domains/{domain}/dns.
+type apiZoneDetail struct {
+	Domain  string      `json:"domain"`
+	Serial  *int64      `json:"serial"` // nil if the zone has no readable SOA
+	Records []apiRecord `json:"records"`
+}
+
+// apiRecord is a record as GET /v1/domains/{domain}/dns returns it.
 //
-// ASSUMPTION: the API identifies zones by domain name without trailing dot.
-func apiZone(zone string) string {
+// The id changes whenever any record with the same host and type is
+// written, so ids must always come from a fresh read.
+type apiRecord struct {
+	ID         string `json:"id"`
+	Host       string `json:"host"` // relative, "@" for the apex, no trailing dot
+	Type       string `json:"type"`
+	Value      string `json:"value"`
+	TTLSeconds int    `json:"ttl_seconds"`
+	Priority   *int   `json:"priority"` // MX and SRV only
+}
+
+// apiBatchRequest is the body of POST /v1/domains/{domain}/dns/records/batch.
+type apiBatchRequest struct {
+	Operations []apiBatchOp `json:"operations"`
+	// ExpectedSerial makes the server refuse the batch with 409
+	// DNS_ZONE_CHANGED if the zone changed since we read it.
+	ExpectedSerial *int64 `json:"expected_serial,omitempty"`
+}
+
+// apiBatchOp is one operation of a batch. The API refuses unknown or
+// inapplicable fields, so everything is omitempty.
+type apiBatchOp struct {
+	Action     string `json:"action"` // create, delete
+	ID         string `json:"id,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Type       string `json:"type,omitempty"`
+	Value      string `json:"value,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	Priority   *int   `json:"priority,omitempty"`
+}
+
+// apiBatchResult is the data of a batch response (HTTP 200 or 207).
+type apiBatchResult struct {
+	Outcomes []apiBatchOutcome `json:"outcomes"`
+}
+
+// apiBatchOutcome is the result of one batch operation.
+type apiBatchOutcome struct {
+	Action     string    `json:"action"`
+	Host       *string   `json:"host"`
+	Type       *string   `json:"type"`
+	ID         *string   `json:"id"`
+	Outcome    string    `json:"outcome"` // applied, failed, skipped, unknown
+	SkipReason string    `json:"skip_reason,omitempty"`
+	Error      *apiError `json:"error,omitempty"`
+}
+
+// TTL limits of the API, in seconds.
+const (
+	minTTL = 60
+	maxTTL = 86400
+)
+
+// apiDomain turns a libdns zone ("example.com.") into the form the API
+// expects in paths: lowercase, no trailing dot. IDN zones must already be in
+// punycode (xn--...); the API does not convert them.
+func apiDomain(zone string) string {
 	return strings.ToLower(strings.TrimSuffix(zone, "."))
 }
 
 // toLibdns converts an API record to the most specific libdns type available
-// (libdns.TXT, libdns.Address, ...), falling back to the generic libdns.RR.
+// (libdns.TXT, libdns.MX, ...). Netsite's URL redirect pseudo-type, and any
+// value libdns cannot parse, is returned as a generic libdns.RR.
 func toLibdns(ar apiRecord) libdns.Record {
 	rr := libdns.RR{
-		Name: ar.Name,
+		Name: ar.Host,
 		Type: ar.Type,
-		TTL:  time.Duration(ar.TTL) * time.Second,
-		Data: ar.Content,
+		TTL:  time.Duration(ar.TTLSeconds) * time.Second,
+		Data: ar.Value,
 	}
+
+	switch ar.Type {
+	case "CNAME", "NS":
+		rr.Data = fqdn(ar.Value)
+	case "MX":
+		rr.Data = fmt.Sprintf("%d %s", deref(ar.Priority), fqdn(ar.Value))
+	case "SRV":
+		// API value is "weight port target"; libdns wants "priority weight port target".
+		f := strings.Fields(ar.Value)
+		if len(f) == 3 {
+			rr.Data = fmt.Sprintf("%d %s %s %s", deref(ar.Priority), f[0], f[1], fqdn(f[2]))
+		}
+	case "TXT":
+		if text, err := decodeTXT(ar.Value); err == nil {
+			rr.Data = text
+		}
+	}
+
 	if parsed, err := rr.Parse(); err == nil {
 		return parsed
 	}
 	return rr
 }
 
-// fromLibdns converts a libdns record to the API representation.
-func fromLibdns(rec libdns.Record) apiRecord {
+// fromLibdns converts a libdns record to a batch create operation.
+func fromLibdns(rec libdns.Record) (apiBatchOp, error) {
 	rr := rec.RR()
-	return apiRecord{
-		Name:    apiName(rr.Name),
-		Type:    strings.ToUpper(rr.Type),
-		Content: rr.Data,
-		TTL:     int(rr.TTL / time.Second),
+	op := apiBatchOp{
+		Action:     "create",
+		Host:       apiHost(rr.Name),
+		Type:       strings.ToUpper(rr.Type),
+		Value:      rr.Data,
+		TTLSeconds: apiTTL(rr.TTL),
 	}
+
+	// Parse generic libdns.RR values into their typed form so that MX and SRV
+	// can be split into value and priority.
+	parsed, err := rr.Parse()
+	if err != nil {
+		return op, fmt.Errorf("netsite: invalid %s record %q: %w", rr.Type, rr.Name, err)
+	}
+
+	switch r := parsed.(type) {
+	case libdns.CNAME:
+		op.Value = strings.TrimSuffix(r.Target, ".")
+	case libdns.NS:
+		op.Value = strings.TrimSuffix(r.Target, ".")
+	case libdns.MX:
+		prio := int(r.Preference)
+		op.Priority = &prio
+		op.Value = trimDot(r.Target)
+	case libdns.SRV:
+		prio := int(r.Priority)
+		op.Priority = &prio
+		op.Value = fmt.Sprintf("%d %d %s", r.Weight, r.Port, trimDot(r.Target))
+	case libdns.TXT:
+		op.Value = encodeTXT(r.Text)
+	}
+	return op, nil
 }
 
-// apiName normalizes a libdns relative name; "" and "@" both mean the apex.
-func apiName(name string) string {
+// apiHost converts a libdns relative name to the API's host field.
+func apiHost(name string) string {
 	if name == "" {
 		return "@"
 	}
-	return name
+	return strings.ToLower(name)
 }
 
-// rrsetKey identifies the RRset (name + type) a record belongs to.
-func rrsetKey(ar apiRecord) string {
-	return fmt.Sprintf("%s\x00%s", strings.ToLower(ar.Name), strings.ToUpper(ar.Type))
+// apiTTL converts a libdns TTL to seconds within the API's limits. 0 means
+// "not set", which the API turns into the record set's TTL (3600 for a new set).
+func apiTTL(ttl time.Duration) int {
+	if ttl <= 0 {
+		return 0
+	}
+	s := int(ttl / time.Second)
+	return min(max(s, minTTL), maxTTL)
 }
 
-// sameRecord reports whether two records are identical (ignoring ID).
-func sameRecord(a, b apiRecord) bool {
-	return rrsetKey(a) == rrsetKey(b) && a.Content == b.Content && a.TTL == b.TTL
+// fqdn adds the trailing dot libdns expects on hostname targets. "." (the
+// null target of MX and SRV) is left alone.
+func fqdn(name string) string {
+	if strings.HasSuffix(name, ".") {
+		return name
+	}
+	return name + "."
 }
 
-// matchesForDelete implements the DeleteRecords matching rules: name must
-// match; type, TTL and data match only if they are set in the input.
-func matchesForDelete(ex apiRecord, in libdns.RR) bool {
-	if !strings.EqualFold(ex.Name, apiName(in.Name)) {
-		return false
+// trimDot removes a trailing dot, except from the null target ".".
+func trimDot(name string) string {
+	if name == "." {
+		return name
 	}
-	if in.Type != "" && !strings.EqualFold(ex.Type, in.Type) {
-		return false
-	}
-	if in.TTL != 0 && ex.TTL != int(in.TTL/time.Second) {
-		return false
-	}
-	if in.Data != "" && ex.Content != in.Data {
-		return false
-	}
-	return true
+	return strings.TrimSuffix(name, ".")
 }
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+// encodeTXT returns the value to send for a TXT record. Plain text is sent as
+// is. Text the API would misread (leading or trailing whitespace, quotes) is
+// sent in quoted zone-file form, which the API also accepts.
+func encodeTXT(text string) string {
+	if text != strings.TrimSpace(text) || strings.Contains(text, `"`) {
+		return strconv.Quote(text)
+	}
+	return text
+}
+
+// decodeTXT undoes the API's quoted form: when a TXT value is made entirely
+// of double-quoted strings ("..." "..."), they are unquoted and joined.
+// Anything else is returned unchanged.
+func decodeTXT(value string) (string, error) {
+	if !strings.HasPrefix(value, `"`) {
+		return value, nil
+	}
+	var sb strings.Builder
+	rest := value
+	for rest != "" {
+		if rest[0] != '"' {
+			return "", fmt.Errorf("malformed quoted TXT value: %q", value)
+		}
+		// Find the closing quote, skipping escaped characters.
+		end := 1
+		for ; end < len(rest); end++ {
+			if rest[end] == '\\' {
+				end++
+			} else if rest[end] == '"' {
+				break
+			}
+		}
+		if end >= len(rest) {
+			return "", fmt.Errorf("unterminated quoted TXT value: %q", value)
+		}
+		part, err := unescapeTXT(rest[1:end])
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString(part)
+		rest = strings.TrimLeft(rest[end+1:], " ")
+	}
+	return sb.String(), nil
+}
+
+// unescapeTXT decodes \" \\ and \DDD escapes of one character-string.
+func unescapeTXT(s string) (string, error) {
+	var sb strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' {
+			sb.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(s) {
+			return "", fmt.Errorf("trailing backslash in TXT value")
+		}
+		if i+2 < len(s) && isDigit(s[i]) && isDigit(s[i+1]) && isDigit(s[i+2]) {
+			n, _ := strconv.Atoi(s[i : i+3])
+			if n > 255 {
+				return "", fmt.Errorf("invalid escape \\%s in TXT value", s[i:i+3])
+			}
+			sb.WriteByte(byte(n))
+			i += 2
+			continue
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String(), nil
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }

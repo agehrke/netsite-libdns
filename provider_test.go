@@ -2,209 +2,182 @@ package netsite
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
+	"net/netip"
+	"slices"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/libdns/libdns"
 )
 
-// fakeAPI is an in-memory implementation of the (assumed) netsite API.
-type fakeAPI struct {
-	mu      sync.Mutex
-	token   string
-	nextID  int
-	records map[string][]apiRecord // zone -> records
-}
+const zone = "example.dk."
 
-func newFakeAPI(t *testing.T, token string) (*fakeAPI, *httptest.Server) {
+func newTestProvider(t *testing.T, records ...apiRecord) (*Provider, *fakeAPI) {
 	t.Helper()
-	f := &fakeAPI{token: token, records: map[string][]apiRecord{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	return f, srv
+	f, srv := newFakeAPI(t, "nsk_secret")
+	f.addZone("example.dk", records...)
+	return &Provider{APIToken: "nsk_secret", BaseURL: srv.URL}, f
 }
 
-func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if r.Header.Get("Authorization") != "Bearer "+f.token {
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(apiError{Message: "invalid token"})
-		return
-	}
-
-	if r.Method == http.MethodGet && r.URL.Path == "/domains" {
-		domains := []apiDomain{}
-		for z := range f.records {
-			domains = append(domains, apiDomain{Name: z})
+// zoneContent returns the fake zone as sorted "host type value ttl" lines.
+func zoneContent(f *fakeAPI) []string {
+	var lines []string
+	for _, r := range f.zones["example.dk"].records {
+		v := r.Value
+		if r.Priority != nil {
+			v = strconv.Itoa(*r.Priority) + " " + v
 		}
-		json.NewEncoder(w).Encode(domains)
-		return
+		lines = append(lines, r.Host+" "+r.Type+" "+v+" "+strconv.Itoa(r.TTLSeconds))
 	}
-
-	// Paths: /domains/{zone}/records[/{id}]
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < 3 || parts[0] != "domains" || parts[2] != "records" {
-		http.NotFound(w, r)
-		return
-	}
-	zone := parts[1]
-
-	switch {
-	case r.Method == http.MethodGet && len(parts) == 3:
-		recs := f.records[zone]
-		if recs == nil {
-			recs = []apiRecord{}
-		}
-		json.NewEncoder(w).Encode(recs)
-
-	case r.Method == http.MethodPost && len(parts) == 3:
-		var rec apiRecord
-		if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		f.nextID++
-		rec.ID = strconv.Itoa(f.nextID)
-		f.records[zone] = append(f.records[zone], rec)
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(rec)
-
-	case r.Method == http.MethodDelete && len(parts) == 4:
-		recs := f.records[zone]
-		for i, rec := range recs {
-			if rec.ID == parts[3] {
-				f.records[zone] = append(recs[:i], recs[i+1:]...)
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-		}
-		http.NotFound(w, r)
-
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
-	}
+	slices.Sort(lines)
+	return lines
 }
 
-func newTestProvider(t *testing.T) (*Provider, *fakeAPI) {
-	f, srv := newFakeAPI(t, "secret")
-	return &Provider{APIToken: "secret", BaseURL: srv.URL}, f
+func assertZone(t *testing.T, f *fakeAPI, want ...string) {
+	t.Helper()
+	got := zoneContent(f)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("zone content:\n got  %q\n want %q", got, want)
+	}
 }
-
-const zone = "example.com."
 
 func TestACMEChallengeFlow(t *testing.T) {
-	// This is what Caddy does for a DNS-01 challenge: append a TXT record,
-	// then delete it again.
+	// What Caddy does for a DNS-01 challenge: append a TXT record, then
+	// delete it again. Two challenges for the same name run side by side.
 	p, f := newTestProvider(t)
 	ctx := context.Background()
 
-	txt := libdns.TXT{Name: "_acme-challenge", Text: "token-value", TTL: 2 * time.Minute}
+	first := libdns.TXT{Name: "_acme-challenge", Text: "token-1", TTL: time.Minute}
+	second := libdns.TXT{Name: "_acme-challenge", Text: "token-2", TTL: time.Minute}
 
-	added, err := p.AppendRecords(ctx, zone, []libdns.Record{txt})
-	if err != nil {
-		t.Fatalf("AppendRecords: %v", err)
+	for _, rec := range []libdns.TXT{first, second} {
+		added, err := p.AppendRecords(ctx, zone, []libdns.Record{rec})
+		if err != nil {
+			t.Fatalf("AppendRecords: %v", err)
+		}
+		if len(added) != 1 || added[0].(libdns.TXT).Text != rec.Text {
+			t.Fatalf("unexpected added records: %#v", added)
+		}
 	}
-	if len(added) != 1 {
-		t.Fatalf("expected 1 added record, got %d", len(added))
-	}
-	if got, ok := added[0].(libdns.TXT); !ok || got.Text != "token-value" {
-		t.Fatalf("unexpected added record: %#v", added[0])
-	}
-	if stored := f.records["example.com"]; len(stored) != 1 || stored[0].TTL != 120 {
-		t.Fatalf("unexpected stored records: %+v", stored)
-	}
+	assertZone(t, f, "_acme-challenge TXT token-1 60", "_acme-challenge TXT token-2 60")
 
-	deleted, err := p.DeleteRecords(ctx, zone, []libdns.Record{txt})
-	if err != nil {
-		t.Fatalf("DeleteRecords: %v", err)
+	// Deleting the first changes the ids of the record set; the second
+	// delete must still work, because the provider reads ids fresh.
+	for _, rec := range []libdns.TXT{first, second} {
+		deleted, err := p.DeleteRecords(ctx, zone, []libdns.Record{rec})
+		if err != nil {
+			t.Fatalf("DeleteRecords: %v", err)
+		}
+		if len(deleted) != 1 {
+			t.Fatalf("expected 1 deleted record, got %d", len(deleted))
+		}
 	}
-	if len(deleted) != 1 {
-		t.Fatalf("expected 1 deleted record, got %d", len(deleted))
-	}
-	if n := len(f.records["example.com"]); n != 0 {
-		t.Fatalf("expected empty zone, got %d records", n)
-	}
+	assertZone(t, f)
 }
 
 func TestGetRecordsReturnsTypedRecords(t *testing.T) {
-	p, f := newTestProvider(t)
-	f.records["example.com"] = []apiRecord{
-		{ID: "1", Name: "@", Type: "A", Content: "192.0.2.1", TTL: 3600},
-		{ID: "2", Name: "www", Type: "CNAME", Content: "example.com.", TTL: 3600},
-		{ID: "3", Name: "@", Type: "MX", Content: "10 mail.example.com.", TTL: 3600},
-	}
+	prio := 10
+	p, _ := newTestProvider(t,
+		apiRecord{Host: "@", Type: "A", Value: "192.0.2.1", TTLSeconds: 3600},
+		apiRecord{Host: "www", Type: "CNAME", Value: "example.dk", TTLSeconds: 3600},
+		apiRecord{Host: "@", Type: "MX", Value: "mail.example.dk", Priority: &prio, TTLSeconds: 3600},
+		apiRecord{Host: "old", Type: "URL", Value: "https://example.dk/", TTLSeconds: 3600},
+	)
 
 	recs, err := p.GetRecords(context.Background(), zone)
 	if err != nil {
 		t.Fatalf("GetRecords: %v", err)
 	}
-	if len(recs) != 3 {
-		t.Fatalf("expected 3 records, got %d", len(recs))
+	if len(recs) != 4 {
+		t.Fatalf("expected 4 records, got %d", len(recs))
 	}
-	if _, ok := recs[0].(libdns.Address); !ok {
-		t.Errorf("record 0: expected libdns.Address, got %T", recs[0])
+	if a, ok := recs[0].(libdns.Address); !ok || a.IP != netip.MustParseAddr("192.0.2.1") {
+		t.Errorf("record 0: got %#v", recs[0])
 	}
-	if _, ok := recs[1].(libdns.CNAME); !ok {
-		t.Errorf("record 1: expected libdns.CNAME, got %T", recs[1])
+	if c, ok := recs[1].(libdns.CNAME); !ok || c.Target != "example.dk." {
+		t.Errorf("record 1: got %#v", recs[1])
 	}
-	if mx, ok := recs[2].(libdns.MX); !ok || mx.Preference != 10 {
-		t.Errorf("record 2: expected MX with preference 10, got %#v", recs[2])
+	if mx, ok := recs[2].(libdns.MX); !ok || mx.Preference != 10 || mx.Target != "mail.example.dk." {
+		t.Errorf("record 2: got %#v", recs[2])
 	}
+	if rr, ok := recs[3].(libdns.RR); !ok || rr.Type != "URL" {
+		t.Errorf("record 3: got %#v", recs[3])
+	}
+}
+
+func TestAppendExistingRecordIsNotAnError(t *testing.T) {
+	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+
+	added, err := p.AppendRecords(context.Background(), zone, []libdns.Record{
+		libdns.Address{Name: "www", IP: netip.MustParseAddr("192.0.2.1"), TTL: 5 * time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	if len(added) != 1 {
+		t.Fatalf("expected the existing record to be returned, got %d", len(added))
+	}
+	assertZone(t, f, "www A 192.0.2.1 300")
 }
 
 func TestSetRecordsReplacesOnlyTheRRset(t *testing.T) {
-	p, f := newTestProvider(t)
-	f.records["example.com"] = []apiRecord{
-		{ID: "1", Name: "@", Type: "A", Content: "192.0.2.1", TTL: 3600},
-		{ID: "2", Name: "@", Type: "A", Content: "192.0.2.2", TTL: 3600},
-		{ID: "3", Name: "@", Type: "TXT", Content: "hello world", TTL: 3600},
-	}
-	f.nextID = 3
+	p, f := newTestProvider(t,
+		apiRecord{Host: "@", Type: "A", Value: "192.0.2.1", TTLSeconds: 3600},
+		apiRecord{Host: "@", Type: "A", Value: "192.0.2.2", TTLSeconds: 3600},
+		apiRecord{Host: "@", Type: "TXT", Value: "hello world", TTLSeconds: 3600},
+	)
 
-	ip := libdns.RR{Name: "@", Type: "A", Data: "192.0.2.2", TTL: time.Hour}
-	newIP := libdns.RR{Name: "@", Type: "A", Data: "192.0.2.3", TTL: time.Hour}
-	if _, err := p.SetRecords(context.Background(), zone, []libdns.Record{ip, newIP}); err != nil {
+	set, err := p.SetRecords(context.Background(), zone, []libdns.Record{
+		libdns.Address{Name: "@", IP: netip.MustParseAddr("192.0.2.2"), TTL: time.Hour},
+		libdns.Address{Name: "@", IP: netip.MustParseAddr("192.0.2.3"), TTL: time.Hour},
+	})
+	if err != nil {
 		t.Fatalf("SetRecords: %v", err)
 	}
-
-	got := map[string]bool{}
-	for _, r := range f.records["example.com"] {
-		got[r.Type+" "+r.Content] = true
+	if len(set) != 2 {
+		t.Fatalf("expected 2 records returned, got %d", len(set))
 	}
-	want := []string{"A 192.0.2.2", "A 192.0.2.3", "TXT hello world"}
-	if len(got) != len(want) {
-		t.Fatalf("expected %v, got %v", want, got)
-	}
-	for _, w := range want {
-		if !got[w] {
-			t.Errorf("missing %q in %v", w, got)
-		}
-	}
-	// 192.0.2.2 was already correct and should not have been recreated.
-	for _, r := range f.records["example.com"] {
-		if r.Content == "192.0.2.2" && r.ID != "2" {
-			t.Errorf("unchanged record was recreated with ID %s", r.ID)
-		}
+	assertZone(t, f, "@ A 192.0.2.2 3600", "@ A 192.0.2.3 3600", "@ TXT hello world 3600")
+	if f.batches != 1 {
+		t.Errorf("expected 1 batch request, got %d", f.batches)
 	}
 }
 
-func TestDeleteRecordsWildcards(t *testing.T) {
-	p, f := newTestProvider(t)
-	f.records["example.com"] = []apiRecord{
-		{ID: "1", Name: "_acme-challenge", Type: "TXT", Content: "a", TTL: 60},
-		{ID: "2", Name: "_acme-challenge", Type: "TXT", Content: "b", TTL: 60},
-		{ID: "3", Name: "www", Type: "TXT", Content: "c", TTL: 60},
+func TestSetRecordsRetriesWhenZoneChanged(t *testing.T) {
+	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+
+	// Simulate someone else writing between our read and our first batch.
+	bumped := false
+	f.beforeBatch = func(z *fakeZone) {
+		if !bumped {
+			z.serial++
+			bumped = true
+		}
 	}
 
-	// Only Name and Type set: deletes all TXT records on that name.
+	if _, err := p.SetRecords(context.Background(), zone, []libdns.Record{
+		libdns.Address{Name: "www", IP: netip.MustParseAddr("192.0.2.9"), TTL: 5 * time.Minute},
+	}); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+	if !bumped {
+		t.Fatal("test did not simulate a concurrent change")
+	}
+	assertZone(t, f, "www A 192.0.2.9 300")
+}
+
+func TestDeleteRecordsWildcards(t *testing.T) {
+	p, f := newTestProvider(t,
+		apiRecord{Host: "_acme-challenge", Type: "TXT", Value: "a", TTLSeconds: 60},
+		apiRecord{Host: "_acme-challenge", Type: "TXT", Value: "b", TTLSeconds: 60},
+		apiRecord{Host: "www", Type: "TXT", Value: "c", TTLSeconds: 60},
+	)
+
+	// Only Name and Type set: deletes all TXT records on that name, in one
+	// batch, even though each delete changes the ids of the others.
 	deleted, err := p.DeleteRecords(context.Background(), zone, []libdns.Record{
 		libdns.RR{Name: "_acme-challenge", Type: "TXT"},
 	})
@@ -214,8 +187,50 @@ func TestDeleteRecordsWildcards(t *testing.T) {
 	if len(deleted) != 2 {
 		t.Fatalf("expected 2 deleted, got %d", len(deleted))
 	}
-	if left := f.records["example.com"]; len(left) != 1 || left[0].Name != "www" {
-		t.Fatalf("unexpected remaining records: %+v", left)
+	assertZone(t, f, "www TXT c 60")
+}
+
+func TestDeleteRecordsMatchesGenericInput(t *testing.T) {
+	prio := 10
+	p, f := newTestProvider(t,
+		apiRecord{Host: "@", Type: "MX", Value: "mail.example.dk", Priority: &prio, TTLSeconds: 3600},
+	)
+	// The same MX given as a generic RR, with different case and TTL unset.
+	deleted, err := p.DeleteRecords(context.Background(), zone, []libdns.Record{
+		libdns.RR{Name: "@", Type: "MX", Data: "10 Mail.Example.dk."},
+	})
+	if err != nil || len(deleted) != 1 {
+		t.Fatalf("DeleteRecords: %d deleted, err %v", len(deleted), err)
+	}
+	assertZone(t, f)
+}
+
+func TestDeleteNothingMakesNoWrite(t *testing.T) {
+	p, f := newTestProvider(t)
+	deleted, err := p.DeleteRecords(context.Background(), zone, []libdns.Record{
+		libdns.TXT{Name: "_acme-challenge", Text: "gone"},
+	})
+	if err != nil || len(deleted) != 0 || f.batches != 0 {
+		t.Fatalf("deleted %d, batches %d, err %v", len(deleted), f.batches, err)
+	}
+}
+
+func TestRateLimitIsRetried(t *testing.T) {
+	p, f := newTestProvider(t)
+	f.rateLimitNext = true
+	if _, err := p.GetRecords(context.Background(), zone); err != nil {
+		t.Fatalf("GetRecords after 429: %v", err)
+	}
+}
+
+func TestListZones(t *testing.T) {
+	p, _ := newTestProvider(t)
+	zones, err := p.ListZones(context.Background())
+	if err != nil {
+		t.Fatalf("ListZones: %v", err)
+	}
+	if len(zones) != 1 || zones[0].Name != "example.dk." {
+		t.Fatalf("unexpected zones: %+v", zones)
 	}
 }
 
@@ -227,23 +242,11 @@ func TestMissingToken(t *testing.T) {
 }
 
 func TestAPIErrorIsReported(t *testing.T) {
-	_, srv := newFakeAPI(t, "secret")
-	p := &Provider{APIToken: "wrong", BaseURL: srv.URL}
+	_, srv := newFakeAPI(t, "nsk_secret")
+	p := &Provider{APIToken: "nsk_wrong", BaseURL: srv.URL}
 	_, err := p.GetRecords(context.Background(), zone)
-	if err == nil || !strings.Contains(err.Error(), "invalid token") {
-		t.Fatalf("expected invalid token error, got %v", err)
-	}
-}
-
-func TestListZones(t *testing.T) {
-	p, f := newTestProvider(t)
-	f.records["example.com"] = []apiRecord{}
-
-	zones, err := p.ListZones(context.Background())
-	if err != nil {
-		t.Fatalf("ListZones: %v", err)
-	}
-	if len(zones) != 1 || zones[0].Name != "example.com." {
-		t.Fatalf("unexpected zones: %+v", zones)
+	apiErr, ok := errors.AsType[*Error](err)
+	if !ok || apiErr.Code != "INVALID_API_KEY" || apiErr.HTTPStatus != 401 {
+		t.Fatalf("expected INVALID_API_KEY error, got %v", err)
 	}
 }

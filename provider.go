@@ -1,26 +1,28 @@
 // Package netsite implements a DNS record management client compatible with
-// the libdns interfaces for netsite.dk.
-//
-// The netsite.dk DNS API is not published yet; the HTTP details in client.go
-// are assumptions. Everything in this file only relies on three operations
-// (list, create, delete records) and should not need changes when the real
-// API arrives.
+// the libdns interfaces for netsite.dk, using the Netsite API
+// (https://api.netsite.app).
 package netsite
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/libdns/libdns"
 )
 
 // Provider facilitates DNS record manipulation with netsite.dk.
+//
+// Every write is one read of the zone followed by one batch request, so a
+// libdns call uses one request of the API's write budget (30 per 5 minutes).
 type Provider struct {
-	// APIToken is the API key created in the netsite.dk control panel.
+	// APIToken is an API key ("nsk_...") created on netsite.app under
+	// Account > API keys. For ACME DNS-01 challenges only, a key with the
+	// "Certificate renewal" permission is enough; other record changes
+	// need "Manage".
 	APIToken string `json:"api_token,omitempty"`
 
 	// BaseURL overrides the API endpoint. Optional; mostly useful for tests.
@@ -29,168 +31,169 @@ type Provider struct {
 	// HTTPClient is used for API requests. Optional; defaults to a client
 	// with a 30 second timeout.
 	HTTPClient *http.Client `json:"-"`
-
-	// mu serializes operations, so that read-modify-write sequences like
-	// SetRecords do not interleave. libdns requires concurrency safety.
-	mu sync.Mutex
 }
 
-// GetRecords lists all the records in the zone.
-func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// zoneChangedRetries is how often SetRecords and DeleteRecords re-read the
+// zone and try again when it changed between read and write.
+const zoneChangedRetries = 3
 
+// GetRecords lists all the records in the zone. Netsite's URL redirects are
+// returned as libdns.RR with Type "URL".
+func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
-	apiRecs, err := c.listRecords(ctx, apiZone(zone))
+	z, err := c.getZone(ctx, apiDomain(zone))
 	if err != nil {
 		return nil, err
 	}
-	recs := make([]libdns.Record, 0, len(apiRecs))
-	for _, ar := range apiRecs {
+	recs := make([]libdns.Record, 0, len(z.Records))
+	for _, ar := range z.Records {
 		recs = append(recs, toLibdns(ar))
 	}
 	return recs, nil
 }
 
-// AppendRecords adds records to the zone. It returns the records that were added.
+// AppendRecords adds records to the zone. It returns the records that were
+// added. A record that already exists is not an error: it is returned too.
+//
+// Note that Netsite keeps one TTL per record set (name and type): a record
+// appended with a TTL changes the TTL of the other records of its set.
 func (p *Provider) AppendRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
-	var added []libdns.Record
-	for _, rec := range records {
-		created, err := c.createRecord(ctx, apiZone(zone), fromLibdns(rec))
-		if err != nil {
-			return added, err
-		}
-		added = append(added, toLibdns(created))
+	ops, err := createOps(records)
+	if err != nil {
+		return nil, err
 	}
-	return added, nil
+
+	outcomes, err := c.batch(ctx, apiDomain(zone), apiBatchRequest{Operations: ops})
+	done, err := checkOutcomes(ops, outcomes, err)
+	return pick(canonical(records), done), err
 }
 
 // SetRecords makes sure that, for every (name, type) pair in the input, the
-// zone contains exactly the given records. Records already present with the
-// same value and TTL are left alone; others of that (name, type) are deleted.
+// zone contains exactly the given records. Other records are not touched.
 //
-// This is not atomic: if an error is returned, the zone may be partially
-// updated.
+// It is done in one batch request that is refused if the zone changed after
+// it was read. The batch is not atomic: if an error is returned, some of the
+// changes may have been applied.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
-	z := apiZone(zone)
-
-	existing, err := c.listRecords(ctx, z)
+	creates, err := createOps(records)
 	if err != nil {
 		return nil, err
 	}
+	wanted := canonical(records)
+	domain := apiDomain(zone)
 
-	want := make([]apiRecord, 0, len(records))
-	rrsets := map[string]bool{} // keys of the (name, type) pairs being set
-	for _, rec := range records {
-		ar := fromLibdns(rec)
-		want = append(want, ar)
-		rrsets[rrsetKey(ar)] = true
-	}
-
-	// Delete existing records in the affected RRsets that are not wanted, and
-	// remember which wanted records already exist.
-	alreadyThere := make([]bool, len(want))
-	for _, ex := range existing {
-		if !rrsets[rrsetKey(ex)] {
-			continue
-		}
-		keep := false
-		for i, w := range want {
-			if !alreadyThere[i] && sameRecord(ex, w) {
-				alreadyThere[i] = true
-				keep = true
-				break
-			}
-		}
-		if !keep {
-			if err := c.deleteRecord(ctx, z, ex.ID); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Create what is missing.
-	result := make([]libdns.Record, 0, len(want))
-	for i, w := range want {
-		if alreadyThere[i] {
-			result = append(result, toLibdns(w))
-			continue
-		}
-		created, err := c.createRecord(ctx, z, w)
+	for attempt := 1; ; attempt++ {
+		z, err := c.getZone(ctx, domain)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
-		result = append(result, toLibdns(created))
+
+		// Delete records of the input's (name, type) sets that are not wanted.
+		// Wanted records are always sent as create: the API skips those that
+		// already exist, and updates the TTL of those whose TTL differs.
+		var ops []apiBatchOp
+		for _, ar := range z.Records {
+			ex := toLibdns(ar).RR()
+			inSet, isWanted := false, false
+			for _, w := range wanted {
+				if sameName(ex, w) && ex.Type == w.Type {
+					inSet = true
+					isWanted = isWanted || sameData(ex, w)
+				}
+			}
+			if inSet && !isWanted {
+				ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
+			}
+		}
+		ops = append(ops, creates...)
+
+		outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
+		if isZoneChanged(err) && attempt < zoneChangedRetries {
+			continue
+		}
+		done, err := checkOutcomes(ops, outcomes, err)
+		// The creates are the last len(creates) operations.
+		return pick(wanted, done[len(ops)-len(creates):]), err
 	}
-	return result, nil
 }
 
 // DeleteRecords deletes the given records from the zone if they exist. A
-// record's Type, TTL and Data may be left empty to act as wildcards; Name is
+// record's Type, TTL and Data may be left empty to match any value; Name is
 // always required. It returns the records that were deleted.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
-	z := apiZone(zone)
+	domain := apiDomain(zone)
 
-	existing, err := c.listRecords(ctx, z)
-	if err != nil {
-		return nil, err
-	}
-
-	var deleted []libdns.Record
-	for _, ex := range existing {
-		for _, rec := range records {
-			if matchesForDelete(ex, rec.RR()) {
-				if err := c.deleteRecord(ctx, z, ex.ID); err != nil {
-					return deleted, err
-				}
-				deleted = append(deleted, toLibdns(ex))
-				break
-			}
+	// Normalize the input once, so that e.g. an MX given as a generic
+	// libdns.RR compares equal to the zone's typed record.
+	match := make([]libdns.RR, len(records))
+	for i, rec := range records {
+		match[i] = rec.RR()
+		if match[i].Data != "" {
+			match[i] = canonical([]libdns.Record{rec})[0]
 		}
 	}
-	return deleted, nil
+
+	for attempt := 1; ; attempt++ {
+		z, err := c.getZone(ctx, domain)
+		if err != nil {
+			return nil, err
+		}
+
+		var ops []apiBatchOp
+		var candidates []libdns.RR
+		for _, ar := range z.Records {
+			ex := toLibdns(ar).RR()
+			for _, m := range match {
+				if matchesForDelete(ex, m) {
+					ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
+					candidates = append(candidates, ex)
+					break
+				}
+			}
+		}
+		if len(ops) == 0 {
+			return nil, nil
+		}
+
+		outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
+		if isZoneChanged(err) && attempt < zoneChangedRetries {
+			continue
+		}
+		done, err := checkOutcomes(ops, outcomes, err)
+		return pick(candidates, done), err
+	}
 }
 
-// ListZones lists the zones (domains) on the account.
+// ListZones lists the zones (domains) the API key can reach.
 func (p *Provider) ListZones(ctx context.Context) ([]libdns.Zone, error) {
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
-	domains, err := c.listDomains(ctx)
+	zones, err := c.listZones(ctx)
 	if err != nil {
 		return nil, err
 	}
-	zones := make([]libdns.Zone, 0, len(domains))
-	for _, d := range domains {
-		// libdns zones are fully qualified, with a trailing dot.
-		zones = append(zones, libdns.Zone{Name: strings.TrimSuffix(d.Name, ".") + "."})
+	result := make([]libdns.Zone, 0, len(zones))
+	for _, z := range zones {
+		result = append(result, libdns.Zone{Name: z.Domain + "."})
 	}
-	return zones, nil
+	return result, nil
 }
 
 // client builds an API client from the provider's configuration.
@@ -207,6 +210,129 @@ func (p *Provider) client() (*client, error) {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &client{baseURL: baseURL, token: p.APIToken, httpClient: httpClient}, nil
+}
+
+// createOps converts records to batch create operations.
+func createOps(records []libdns.Record) ([]apiBatchOp, error) {
+	ops := make([]apiBatchOp, 0, len(records))
+	for _, rec := range records {
+		op, err := fromLibdns(rec)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
+	}
+	return ops, nil
+}
+
+// canonical returns records the way the zone will hold them: converted to
+// the API's form and back. This makes input records comparable to records
+// read from the zone (trailing dots, lowercase host names, quoting).
+func canonical(records []libdns.Record) []libdns.RR {
+	out := make([]libdns.RR, len(records))
+	for i, rec := range records {
+		op, err := fromLibdns(rec)
+		if err != nil {
+			out[i] = rec.RR()
+			continue
+		}
+		ar := apiRecord{Host: op.Host, Type: op.Type, Value: op.Value, TTLSeconds: op.TTLSeconds, Priority: op.Priority}
+		out[i] = toLibdns(ar).RR()
+	}
+	return out
+}
+
+// checkOutcomes reports, per operation, whether it took effect (applied, or
+// skipped because the zone already was as asked), and returns an error
+// describing every operation that did not.
+func checkOutcomes(ops []apiBatchOp, outcomes []apiBatchOutcome, err error) ([]bool, error) {
+	done := make([]bool, len(ops))
+	if len(outcomes) != len(ops) {
+		if err == nil {
+			err = fmt.Errorf("netsite: batch answered %d outcomes for %d operations", len(outcomes), len(ops))
+		}
+		return done, err
+	}
+
+	var problems []string
+	for i, o := range outcomes {
+		switch o.Outcome {
+		case "applied", "skipped":
+			done[i] = true
+		case "failed":
+			msg := "failed"
+			if o.Error != nil {
+				msg = o.Error.Code + ": " + o.Error.Message
+			}
+			problems = append(problems, fmt.Sprintf("%s %s: %s", ops[i].Action, describe(ops[i]), msg))
+		default: // unknown, or a value added to the API later
+			problems = append(problems, fmt.Sprintf("%s %s: outcome %q, the zone may or may not have changed", ops[i].Action, describe(ops[i]), o.Outcome))
+		}
+	}
+	if len(problems) > 0 {
+		return done, fmt.Errorf("netsite: %d of %d operations did not succeed: %s", len(problems), len(ops), strings.Join(problems, "; "))
+	}
+	return done, nil
+}
+
+func describe(op apiBatchOp) string {
+	if op.ID != "" {
+		return op.ID
+	}
+	return fmt.Sprintf("%s %s %q", op.Type, op.Host, op.Value)
+}
+
+// pick returns the records whose done flag is set, as typed libdns records.
+func pick(rrs []libdns.RR, done []bool) []libdns.Record {
+	var out []libdns.Record
+	for i, rr := range rrs {
+		if i < len(done) && done[i] {
+			if parsed, err := rr.Parse(); err == nil {
+				out = append(out, parsed)
+			} else {
+				out = append(out, rr)
+			}
+		}
+	}
+	return out
+}
+
+func isZoneChanged(err error) bool {
+	apiErr, ok := errors.AsType[*Error](err)
+	return ok && apiErr.Code == "DNS_ZONE_CHANGED"
+}
+
+func sameName(a, b libdns.RR) bool {
+	return strings.EqualFold(apiHost(a.Name), apiHost(b.Name))
+}
+
+// sameData compares record data. Host names are case-insensitive; TXT and
+// CAA values keep their case.
+func sameData(a, b libdns.RR) bool {
+	switch a.Type {
+	case "TXT", "CAA":
+		return a.Data == b.Data
+	default:
+		return strings.EqualFold(a.Data, b.Data)
+	}
+}
+
+// matchesForDelete implements the DeleteRecords matching rules: name must
+// match; type, TTL and data match only if they are set in the input.
+func matchesForDelete(ex, in libdns.RR) bool {
+	if !sameName(ex, in) {
+		return false
+	}
+	if in.Type != "" && !strings.EqualFold(ex.Type, in.Type) {
+		return false
+	}
+	if in.TTL != 0 && ex.TTL != time.Duration(apiTTL(in.TTL))*time.Second {
+		return false
+	}
+	if in.Data != "" && !sameData(ex, in) {
+		return false
+	}
+	return true
 }
 
 // Interface guards: compilation fails if Provider stops satisfying these.
