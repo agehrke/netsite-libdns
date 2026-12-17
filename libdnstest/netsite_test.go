@@ -15,9 +15,6 @@ package main
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -28,49 +25,6 @@ import (
 	"github.com/libdns/libdns/libdnstest"
 	"github.com/libdns/netsite"
 )
-
-// TestMain runs before the tests. It loads .env from this directory, so the
-// tests also find their configuration when run from an editor such as
-// VS Code, where the shell's `source .env` does not apply.
-func TestMain(m *testing.M) {
-	if err := loadDotEnv(".env"); err != nil {
-		fmt.Fprintln(os.Stderr, "loading .env:", err)
-		os.Exit(1)
-	}
-	os.Exit(m.Run())
-}
-
-// loadDotEnv sets the KEY=VALUE pairs of a .env file as environment
-// variables. Blank lines and lines starting with # are ignored, values may be
-// wrapped in quotes, and variables that are already set are not overridden.
-// A missing file is not an error.
-func loadDotEnv(path string) error {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for n, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
-		if !ok {
-			return fmt.Errorf("%s:%d: expected KEY=VALUE", path, n+1)
-		}
-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-			value = value[1 : len(value)-1]
-		}
-		if _, set := os.LookupEnv(key); !set {
-			os.Setenv(key, value)
-		}
-	}
-	return nil
-}
 
 // setup returns a provider and zone from the environment, or skips the test.
 func setup(t *testing.T) (*netsite.Provider, string) {

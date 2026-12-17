@@ -84,5 +84,8 @@ cp .env.example .env   # fill in key and zone
 set -a && source .env && set +a && go test -v
 ```
 
+In VS Code, `.vscode/settings.json` points the Go extension at the same `.env` file. Without
+the variables, the integration tests are skipped.
+
 `TestACMEChallenge` works with a Certificate renewal key. Set `NETSITE_FULL_SUITE=1` to also
 run the official libdns test suite, which needs a Manage key.
