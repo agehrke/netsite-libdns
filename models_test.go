@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/libdns/libdns"
 )
@@ -72,78 +71,116 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestDecodeTXT(t *testing.T) {
-	tests := map[string]string{
-		`plain text`:           "plain text",
-		`"v=DKIM1; p=AB" "CD"`: "v=DKIM1; p=ABCD",
-		`"a \"quoted\" word"`:  `a "quoted" word`,
-		`"back\\slash \065"`:   `back\slash A`,
+	tests := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "plain", value: `plain text`, want: `plain text`},
+		{name: "two strings are joined", value: `"v=DKIM1; p=AB" "CD"`, want: `v=DKIM1; p=ABCD`},
+		{name: "escaped quotes", value: `"a \"quoted\" word"`, want: `a "quoted" word`},
+		{name: "escaped backslash and byte value", value: `"back\\slash \065"`, want: `back\slash A`},
+
+		{name: "unterminated", value: `"unterminated`, wantErr: true},
+		{name: "text after the quoted string", value: `"a" b`, wantErr: true},
 	}
-	for in, want := range tests {
-		got, err := decodeTXT(in)
-		if err != nil || got != want {
-			t.Errorf("decodeTXT(%q) = %q, %v; want %q", in, got, err, want)
-		}
-	}
-	for _, bad := range []string{`"unterminated`, `"a" b`} {
-		if _, err := decodeTXT(bad); err == nil {
-			t.Errorf("decodeTXT(%q): expected error", bad)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := decodeTXT(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("decodeTXT(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("decodeTXT(%q) = %q, want %q", tt.value, got, tt.want)
+			}
+		})
 	}
 }
 
 func TestAPITTL(t *testing.T) {
-	cases := map[time.Duration]int{0: 0, time.Second: 60, 5 * time.Minute: 300, 48 * time.Hour: 86400}
-	for in, want := range cases {
-		if got := apiTTL(in); got != want {
-			t.Errorf("apiTTL(%v) = %d, want %d", in, got, want)
-		}
+	tests := []struct {
+		name string
+		ttl  time.Duration
+		want int
+	}{
+		{"zero means unset", 0, 0},
+		{"raised to the minimum", time.Second, 60},
+		{"within limits", 5 * time.Minute, 300},
+		{"lowered to the maximum", 48 * time.Hour, 86400},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := apiTTL(tt.ttl); got != tt.want {
+				t.Errorf("apiTTL(%v) = %d, want %d", tt.ttl, got, tt.want)
+			}
+		})
 	}
 }
 
-func TestQuoteTXT(t *testing.T) {
-	tests := map[string]string{
-		` lead`:       `" lead"`,
-		"a\"\tb":      "\"a\\\"\tb\"", // the tab stays a tab
-		`back\slash"`: `"back\\slash\""`,
-		"bell\x07":    `"bell\007"`,
-		`"æøå"`:       `"\"æøå\""`, // UTF-8 is kept as is
+func TestEncodeTXT(t *testing.T) {
+	long := strings.Repeat("x", 700)
+
+	tests := []struct {
+		name string
+		text string
+		want string
+	}{
+		// Sent as is.
+		{"plain", `plain`, `plain`},
+		{"quotes inside", `say "hi" to me`, `say "hi" to me`},
+		{"quote at start only", `"hi" there`, `"hi" there`},
+		{"backslash", `back\slash`, `back\slash`},
+		{"tab and UTF-8", "tab\tinside æøå", "tab\tinside æøå"},
+		{"long text is split by the API", long, long},
+
+		// Quoted, because the API would misread them.
+		{"leading space", ` lead`, `" lead"`},
+		{"trailing space", `trail `, `"trail "`},
+		{"wrapped in quotes", `"hello"`, `"\"hello\""`},
+		{"lone double quote", `"`, `"\""`},
+		{"looks like a split value", `a" "b`, `"a\" \"b"`},
+		{"escapes backslash and quote", ` back\slash "hi"`, `" back\\slash \"hi\""`},
 	}
-	for in, want := range tests {
-		if got := quoteTXT(in); got != want {
-			t.Errorf("quoteTXT(%q) = %q, want %q", in, got, want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := encodeTXT(tt.text); got != tt.want {
+				t.Errorf("encodeTXT(%q) = %q, want %q", tt.text, got, tt.want)
+			}
+		})
 	}
 }
 
-// TestTXTRoundTrip checks that every TXT value survives encodeTXT and
-// decodeTXT unchanged, including long values that must be split into
-// character-strings of at most 255 bytes.
+// TestTXTRoundTrip checks that every text we send is the text the consumer
+// gets back, also when it looks like quoted form but isn't.
 func TestTXTRoundTrip(t *testing.T) {
-	long := `"` + strings.Repeat("æ", 200) + strings.Repeat("x", 300) // 701 bytes, UTF-8 across a split
-	values := []string{
-		"plain", " leading space", "trailing space ", `say "hi"`, "a\t\"b",
-		`back\slash "quoted"`, "control\x01char ", long,
+	tests := []struct {
+		name string
+		text string
+	}{
+		{"plain", `plain`},
+		{"leading space", ` leading space`},
+		{"trailing space", `trailing space `},
+		{"quote at end only", `say "hi"`},
+		{"quote at start only", `"hi" there`},
+		{"wrapped in quotes", `"hello"`},
+		{"lone double quote", `"`},
+		{"looks like a split value", `a" "b`},
+		{"tab and quote", "a\t\"b "},
+		{"backslash and quotes", `back\slash "quoted" `},
+		{"UTF-8 in quotes", `"æøå"`},
 	}
-	for _, v := range values {
-		enc := encodeTXT(v)
-		if !utf8.ValidString(enc) {
-			t.Errorf("encodeTXT(%q) is not valid UTF-8: %q", v, enc)
-		}
-		got, err := decodeTXT(enc)
-		if err != nil || got != v {
-			t.Errorf("round trip of %q: got %q, err %v (encoded %q)", v, got, err, enc)
-		}
-	}
-
-	// Each character-string of the long value holds at most 255 bytes.
-	parts := strings.Split(strings.Trim(quoteTXT(long), `"`), `" "`)
-	if len(parts) < 3 {
-		t.Fatalf("expected the long value split into 3+ strings, got %d", len(parts))
-	}
-	for i, part := range parts {
-		dec, err := unescapeTXT(part)
-		if err != nil || len(dec) > maxTXTString {
-			t.Errorf("part %d: %d bytes, err %v", i, len(dec), err)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := libdns.TXT{Name: "x", TTL: time.Minute, Text: tt.text}
+			op, err := fromLibdns(in)
+			if err != nil {
+				t.Fatalf("fromLibdns: %v", err)
+			}
+			got := toLibdns(apiRecord{Host: op.Host, Type: op.Type, Value: op.Value, TTLSeconds: 60})
+			if got != in {
+				t.Errorf("got %#v, want %#v (sent %q)", got, in, op.Value)
+			}
+		})
 	}
 }

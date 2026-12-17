@@ -2,10 +2,10 @@ package netsite
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/libdns/libdns"
 )
@@ -133,6 +133,8 @@ func toLibdns(ar apiRecord) libdns.Record {
 			rr.Data = fmt.Sprintf("%d %s %s %s", deref(ar.Priority), f[0], f[1], fqdn(f[2]))
 		}
 	case "TXT":
+		// On error the value isn't in quoted form (e.g. `"hi" there`), so it
+		// is already the plain text.
 		if text, err := decodeTXT(ar.Value); err == nil {
 			rr.Data = text
 		}
@@ -231,57 +233,38 @@ func deref(p *int) int {
 	return *p
 }
 
-// encodeTXT returns the value to send for a TXT record. Plain text is sent as
-// is. Text the API would misread (leading or trailing whitespace, quotes) is
-// sent in quoted zone-file form, which the API also accepts.
+// encodeTXT returns the value to send for a TXT record. The API takes plain
+// text, so that is what we send, except for the few texts it would misread.
+// Those are wrapped in double quotes, with " and \ escaped by a backslash.
+//
+// This is separate from JSON escaping, which encoding/json does for us.
 func encodeTXT(text string) string {
-	if text == strings.TrimSpace(text) && !strings.Contains(text, `"`) {
+	if !needsQuoting(text) {
 		return text
 	}
-	return quoteTXT(text)
+	return `"` + txtEscaper.Replace(text) + `"`
 }
 
-// maxTXTString is the most bytes one DNS character-string can hold.
-const maxTXTString = 255
+// txtEscaper puts a backslash before each backslash and double quote.
+var txtEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
-// quoteTXT writes text in quoted zone-file form (RFC 1035 §5.1): one or more
-// character-strings of at most 255 bytes, each in double quotes, separated
-// by a space. Inside the quotes, " and \ are escaped with a backslash and
-// control characters (except tab) are written as \DDD, a decimal byte value.
-// Other text, including UTF-8, is written as is; strings are only split
-// between whole characters, so the value stays valid UTF-8.
-//
-// This is not Go's strconv.Quote: Go writes escapes such as \t and \x00,
-// which zone-file syntax reads as the letters t and x00.
-func quoteTXT(text string) string {
-	var sb strings.Builder
-	sb.WriteByte('"')
-	n := 0 // bytes in the current character-string
-	for i := 0; i < len(text); {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if n+size > maxTXTString {
-			sb.WriteString(`" "`)
-			n = 0
-		}
-		switch {
-		case r == '"' || r == '\\':
-			sb.WriteByte('\\')
-			sb.WriteByte(byte(r))
-		case (r < 0x20 && r != '\t') || r == 0x7f:
-			fmt.Fprintf(&sb, "\\%03d", r)
-		default:
-			sb.WriteString(text[i : i+size])
-		}
-		n += size
-		i += size
-	}
-	sb.WriteByte('"')
-	return sb.String()
+// splitTXT matches the gap between two quoted strings: "..." "...".
+var splitTXT = regexp.MustCompile(`"\s+"`)
+
+// needsQuoting reports whether the API would misread text sent as is:
+//   - leading or trailing whitespace is dropped
+//   - text that starts and ends with a quote is unquoted
+//   - quote, whitespace, quote is refused as a badly split value
+func needsQuoting(text string) bool {
+	return text != strings.TrimSpace(text) ||
+		strings.HasPrefix(text, `"`) && strings.HasSuffix(text, `"`) ||
+		splitTXT.MatchString(text)
 }
 
 // decodeTXT undoes the API's quoted form: when a TXT value is made entirely
 // of double-quoted strings ("..." "..."), they are unquoted and joined.
-// Anything else is returned unchanged.
+// Text that doesn't start with a quote is returned unchanged. Text that does,
+// but isn't in quoted form, is an error.
 func decodeTXT(value string) (string, error) {
 	if !strings.HasPrefix(value, `"`) {
 		return value, nil
