@@ -44,9 +44,10 @@ p := &netsite.Provider{
 - Supports `GetRecords`, `AppendRecords`, `SetRecords`, `DeleteRecords` and `ListZones`.
 - Each write is one read of the zone and one batch request, so it costs one request of the
   API's write budget (30 per 5 minutes). Rate-limit answers are retried after the wait the API asks for.
-- `SetRecords` and `DeleteRecords` send the zone serial they read; if the zone changed in the
-  meantime, they read it again and retry. Batches are **not atomic**: on error, some changes
-  may have been applied.
+- `SetRecords` and `DeleteRecords` send the zone serial they read. If the zone changed in the
+  meantime, nothing is written and the error wraps a `*netsite.Error` with `Code`
+  `DNS_ZONE_CHANGED`. They don't retry; call again if you want to.
+- Batches are **not atomic**: on any other error, some changes may have been applied.
 - `AppendRecords` of a record that already exists is not an error.
 - `DeleteRecords` treats empty `Type`, `TTL` and `Data` as wildcards.
 - Netsite keeps one TTL per record set (name and type): writing a record with a TTL changes

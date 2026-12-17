@@ -147,27 +147,40 @@ func TestSetRecordsReplacesOnlyTheRRset(t *testing.T) {
 	}
 }
 
-func TestSetRecordsRetriesWhenZoneChanged(t *testing.T) {
-	p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+// TestZoneChangedIsReported checks that a change made by someone else between
+// our read and our write is reported to the caller, and that nothing is written.
+func TestZoneChangedIsReported(t *testing.T) {
+	www := func(ip string) []libdns.Record {
+		return []libdns.Record{libdns.Address{Name: "www", IP: netip.MustParseAddr(ip), TTL: 5 * time.Minute}}
+	}
+	tests := []struct {
+		name  string
+		write func(p *Provider) ([]libdns.Record, error)
+	}{
+		{"SetRecords", func(p *Provider) ([]libdns.Record, error) {
+			return p.SetRecords(context.Background(), zone, www("192.0.2.9"))
+		}},
+		{"DeleteRecords", func(p *Provider) ([]libdns.Record, error) {
+			return p.DeleteRecords(context.Background(), zone, www("192.0.2.1"))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, f := newTestProvider(t, apiRecord{Host: "www", Type: "A", Value: "192.0.2.1", TTLSeconds: 300})
+			f.beforeBatch = func(z *fakeZone) { z.serial++ }
 
-	// Simulate someone else writing between our read and our first batch.
-	bumped := false
-	f.beforeBatch = func(z *fakeZone) {
-		if !bumped {
-			z.serial++
-			bumped = true
-		}
-	}
+			recs, err := tt.write(p)
 
-	if _, err := p.SetRecords(context.Background(), zone, []libdns.Record{
-		libdns.Address{Name: "www", IP: netip.MustParseAddr("192.0.2.9"), TTL: 5 * time.Minute},
-	}); err != nil {
-		t.Fatalf("SetRecords: %v", err)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) || apiErr.Code != "DNS_ZONE_CHANGED" {
+				t.Fatalf("expected DNS_ZONE_CHANGED, got %v", err)
+			}
+			if len(recs) != 0 {
+				t.Errorf("expected no records, got %v", recs)
+			}
+			assertZone(t, f, "www A 192.0.2.1 300")
+		})
 	}
-	if !bumped {
-		t.Fatal("test did not simulate a concurrent change")
-	}
-	assertZone(t, f, "www A 192.0.2.9 300")
 }
 
 func TestDeleteRecordsWildcards(t *testing.T) {

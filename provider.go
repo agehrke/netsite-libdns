@@ -34,10 +34,6 @@ type Provider struct {
 	UserAgent string `json:"user_agent,omitempty"`
 }
 
-// zoneChangedRetries is how often SetRecords and DeleteRecords re-read the
-// zone and try again when it changed between read and write.
-const zoneChangedRetries = 3
-
 // GetRecords lists all the records in the zone. Netsite's URL redirects are
 // returned as libdns.RR with Type "URL".
 func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
@@ -82,9 +78,11 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 // SetRecords makes sure that, for every (name, type) pair in the input, the
 // zone contains exactly the given records. Other records are not touched.
 //
-// It is done in one batch request that is refused if the zone changed after
-// it was read. The batch is not atomic: if an error is returned, some of the
-// changes may have been applied.
+// It is done in one batch request. If the zone changed after it was read, the
+// API refuses the whole batch and the returned error wraps an [*Error] with
+// Code "DNS_ZONE_CHANGED": nothing was written, and it is safe to call again.
+// On any other error some of the changes may have been applied, since a batch
+// is not atomic.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
 	if len(records) == 0 {
 		return nil, nil // no record sets named, so nothing to change
@@ -100,44 +98,42 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 	wanted := canonical(records)
 	domain := apiDomain(zone)
 
-	for attempt := 1; ; attempt++ {
-		z, err := c.getZone(ctx, domain)
-		if err != nil {
-			return nil, err
-		}
-
-		// Delete records of the input's (name, type) sets that are not wanted.
-		// Wanted records are always sent as create: the API skips those that
-		// already exist, and updates the TTL of those whose TTL differs.
-		var ops []apiBatchOp
-		for _, ar := range z.Records {
-			ex := toLibdns(ar).RR()
-			inSet, isWanted := false, false
-			for _, w := range wanted {
-				if sameName(ex, w) && ex.Type == w.Type {
-					inSet = true
-					isWanted = isWanted || sameData(ex, w)
-				}
-			}
-			if inSet && !isWanted {
-				ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
-			}
-		}
-		ops = append(ops, creates...)
-
-		outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
-		if isZoneChanged(err) && attempt < zoneChangedRetries {
-			continue
-		}
-		done, err := batchResult(ops, outcomes, err)
-		// The creates are the last len(creates) operations.
-		return pick(wanted, done[len(ops)-len(creates):]), err
+	z, err := c.getZone(ctx, domain)
+	if err != nil {
+		return nil, err
 	}
+
+	// Delete records of the input's (name, type) sets that are not wanted.
+	// Wanted records are always sent as create: the API skips those that
+	// already exist, and updates the TTL of those whose TTL differs.
+	var ops []apiBatchOp
+	for _, ar := range z.Records {
+		ex := toLibdns(ar).RR()
+		inSet, isWanted := false, false
+		for _, w := range wanted {
+			if sameName(ex, w) && ex.Type == w.Type {
+				inSet = true
+				isWanted = isWanted || sameData(ex, w)
+			}
+		}
+		if inSet && !isWanted {
+			ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
+		}
+	}
+	ops = append(ops, creates...)
+
+	outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
+	done, err := batchResult(ops, outcomes, err)
+	// The creates are the last len(creates) operations.
+	return pick(wanted, done[len(ops)-len(creates):]), err
 }
 
 // DeleteRecords deletes the given records from the zone if they exist. A
 // record's Type, TTL and Data may be left empty to match any value; Name is
 // always required. It returns the records that were deleted.
+//
+// Like SetRecords, it fails with "DNS_ZONE_CHANGED" if the zone changed after
+// it was read.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
 	if len(records) == 0 {
 		return nil, nil
@@ -161,35 +157,30 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 		}
 	}
 
-	for attempt := 1; ; attempt++ {
-		z, err := c.getZone(ctx, domain)
-		if err != nil {
-			return nil, err
-		}
+	z, err := c.getZone(ctx, domain)
+	if err != nil {
+		return nil, err
+	}
 
-		var ops []apiBatchOp
-		var candidates []libdns.RR
-		for _, ar := range z.Records {
-			ex := toLibdns(ar).RR()
-			for _, m := range match {
-				if matchesForDelete(ex, m) {
-					ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
-					candidates = append(candidates, ex)
-					break
-				}
+	var ops []apiBatchOp
+	var candidates []libdns.RR
+	for _, ar := range z.Records {
+		ex := toLibdns(ar).RR()
+		for _, m := range match {
+			if matchesForDelete(ex, m) {
+				ops = append(ops, apiBatchOp{Action: "delete", ID: ar.ID})
+				candidates = append(candidates, ex)
+				break
 			}
 		}
-		if len(ops) == 0 {
-			return nil, nil
-		}
-
-		outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
-		if isZoneChanged(err) && attempt < zoneChangedRetries {
-			continue
-		}
-		done, err := batchResult(ops, outcomes, err)
-		return pick(candidates, done), err
 	}
+	if len(ops) == 0 {
+		return nil, nil
+	}
+
+	outcomes, err := c.batch(ctx, domain, apiBatchRequest{Operations: ops, ExpectedSerial: z.Serial})
+	done, err := batchResult(ops, outcomes, err)
+	return pick(candidates, done), err
 }
 
 // ListZones lists the zones (domains) the API key can reach.
@@ -333,11 +324,6 @@ func pick(rrs []libdns.RR, done []bool) []libdns.Record {
 		}
 	}
 	return out
-}
-
-func isZoneChanged(err error) bool {
-	var apiErr *Error
-	return errors.As(err, &apiErr) && apiErr.Code == "DNS_ZONE_CHANGED"
 }
 
 func sameName(a, b libdns.RR) bool {
