@@ -32,10 +32,13 @@ Optional fields:
 ```go
 p := &netsite.Provider{
 	APIToken:   "your-api-key",
+	BaseURL:    "http://localhost:8080", // default: https://api.netsite.app
 	HTTPClient: &http.Client{Timeout: 10 * time.Second}, // default: 30 second timeout
 	UserAgent:  "myapp/1.0", // default: libdns-netsite (+https://github.com/libdns/netsite)
 }
 ```
+
+`BaseURL` is mainly for tests, such as pointing the provider at a fake API.
 
 ## Behaviour
 
