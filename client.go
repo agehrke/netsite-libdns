@@ -43,6 +43,7 @@ type Error struct {
 	outcomes   []apiBatchOutcome
 }
 
+// Error returns the code, message, HTTP status and request id in one line.
 func (e *Error) Error() string {
 	return fmt.Sprintf("netsite: %s: %s (HTTP %d, request %s)", e.Code, e.Message, e.HTTPStatus, e.RequestID)
 }

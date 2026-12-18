@@ -1,8 +1,6 @@
 netsite.dk for [`libdns`](https://github.com/libdns/libdns)
 =======================
 
-[![Go Reference](https://pkg.go.dev/badge/test.svg)](https://pkg.go.dev/github.com/libdns/netsite)
-
 This package implements the [libdns interfaces](https://github.com/libdns/libdns) for
 [netsite.dk](https://www.netsite.dk/), allowing you to manage DNS records, for example
 to solve ACME DNS-01 challenges in [Caddy](https://caddyserver.com/).
@@ -55,6 +53,9 @@ p := &netsite.Provider{
   leaves the set's TTL (3600 for a new set).
 - Supported types: A, AAAA, CNAME, MX, TXT, SRV, NS, CAA. Netsite's URL redirects are
   returned by `GetRecords` as `libdns.RR` with type `URL`.
+- DNSSEC: `GetRecords` returns every record the API lists (all but SOA); records of other
+  types, DNSSEC ones included, come back as `libdns.RR`. Writing them is not supported: the
+  API only accepts the types above.
 - IDN zones must be given in punycode (`xn--...`).
 
 ## Code layout
